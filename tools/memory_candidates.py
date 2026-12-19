@@ -96,6 +96,21 @@ def capture(text, why, source="", kind="", path=None, now=None):
     return cid
 
 
+#: A touch() holds its lock for milliseconds. A lock older than this was left by a process that
+#: died holding it. 30 s is roughly 1000x a normal hold and still far below "slow forever".
+LOCK_STALE_S = 30.0
+#: Attempts at 0.1 s apart before proceeding without the lock (fail open, never fail stuck).
+LOCK_TRIES = 50
+
+
+def _lock_is_stale(lock, now_s=None):
+    """True only when the lock file exists AND is older than LOCK_STALE_S. Unreadable -> False."""
+    try:
+        return ((now_s or time.time()) - os.path.getmtime(lock)) > LOCK_STALE_S
+    except OSError:
+        return False
+
+
 def touch(cid, path=None, now=None):
     """Record that a candidate was actually RETRIEVED. This is the half that makes it a filter.
 
@@ -115,13 +130,25 @@ def touch(cid, path=None, now=None):
     path = path or FILE
     lock = path + ".lock"
     acquired = False
-    for _ in range(50):                       # ~5s ceiling; a stuck lock must not wedge the caller
+    for _ in range(LOCK_TRIES):               # ~5s ceiling; a stuck lock must not wedge the caller
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.close(fd)
             acquired = True
             break
         except OSError:
+            # A lock left by a process that died holding it used to stay forever: every later
+            # touch() paid the full wait and then ran UNPROTECTED, for good (measured: 5.5 s, the
+            # count still moved, the lock still there afterwards). Break it only when it is far
+            # older than any real hold, then retry the exclusive create.
+            # ⚠ Residual race, accepted: two callers can both judge the same lock stale; the
+            #   O_EXCL create still admits only one of them on the retry.
+            if _lock_is_stale(lock):
+                try:
+                    os.remove(lock)
+                except OSError:
+                    pass
+                continue
             time.sleep(0.1)
     try:
         rows = _rows(path)
@@ -139,8 +166,9 @@ def touch(cid, path=None, now=None):
             os.replace(tmp, path)      # atomic; a crash mid-write must not truncate the queue
         return hit
     finally:
-        # ⚠ RELEASE EVEN IF WE NEVER ACQUIRED — otherwise a timeout leaves the lock forever and every
-        #   later touch() pays the full 5s before proceeding unprotected. Fail open, never fail stuck.
+        # Release ONLY a lock we acquired. Removing one we did not hold could delete a live lock
+        #   belonging to a slow holder. (This comment used to say the opposite of what the code
+        #   does; the code was right.) A stuck lock is handled by the staleness check above.
         if acquired:
             try:
                 os.remove(lock)
@@ -195,6 +223,31 @@ def selftest():
     if unproven:
         print("  FAIL: the only candidate was retrieved, so nothing should be unproven"); ok = False
 
+    # A lock left by a dead process must not make every touch() slow and unprotected forever.
+    global LOCK_TRIES
+    lock = tmp + ".lock"
+    io.open(lock, "w").close()
+    old = time.time() - LOCK_STALE_S - 60
+    os.utime(lock, (old, old))
+    t0 = time.time()
+    touch(a, path=tmp)
+    if time.time() - t0 > 2.0 or os.path.exists(lock):
+        print("  FAIL: a stale lock was not broken — after one crash every touch() pays the full "
+              "wait and runs without the lock, for good"); ok = False
+    if review(path=tmp)[0][0]["retrieved"] != 2:
+        print("  FAIL: the touch after breaking a stale lock did not count"); ok = False
+    # ...and a FRESH lock (a live holder) must be left alone.
+    io.open(lock, "w").close()
+    saved, LOCK_TRIES = LOCK_TRIES, 3
+    try:
+        touch(a, path=tmp)
+    finally:
+        LOCK_TRIES = saved
+    if not os.path.exists(lock):
+        print("  FAIL: a FRESH lock was removed — that deletes a live holder's lock"); ok = False
+    if os.path.exists(lock):
+        os.remove(lock)
+
     # ★★ NOTHING IN THIS MODULE MAY WRITE A MEMORY. Asserted structurally, not by intention:
     #    if a future edit imports the memory writers, the queue has become the thing it exists to
     #    stand in front of.
@@ -211,7 +264,7 @@ def selftest():
         print("  FAIL: imports %s — this module must never be able to promote a candidate "
               "to a memory; promotion is a separate human decision." % sorted(bad)); ok = False
 
-    print("  6/6 candidate cases ok" if ok else "  candidate FAILURES above")
+    print("  8/8 candidate cases ok" if ok else "  candidate FAILURES above")
     print("memory_candidates selftest:", "PASS" if ok else "FAIL")
     return 0 if ok else 2
 

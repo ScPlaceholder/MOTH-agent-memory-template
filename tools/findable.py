@@ -101,6 +101,12 @@ def build_df(corpus_dir):
     return df, n
 
 
+class NoCorpus(RuntimeError):
+    """There is no corpus to count: the folder is absent, or holds no documents. A RuntimeError, so
+    every caller that already handles load_df's refusal is unchanged. Typed so the selftest can tell
+    "this machine has no memory yet" (a setup state) from "the statistics are broken" (a fault)."""
+
+
 def load_df(corpus_dir=None, hint=None):
     """Cached df if present, else counted from the corpus. Raises if neither is possible.
 
@@ -151,12 +157,12 @@ def load_df(corpus_dir=None, hint=None):
             or os.environ.get("MEMORY_DIR")
             or os.path.join(os.path.dirname(HERE), "memory"))
     if not os.path.isdir(root):
-        raise RuntimeError(
+        raise NoCorpus(
             "no term statistics: %s is absent and there is no corpus at %s. Point MEMORY_DIR at "
             "your memory directory." % (DF_PATH, root))
     df, n = build_df(root)
     if n == 0:
-        raise RuntimeError("the corpus at %s contains no .md/.txt documents — refusing to score, "
+        raise NoCorpus("the corpus at %s contains no .md/.txt documents — refusing to score, "
                            "because an empty corpus makes every word look distinctive." % root)
     return df, n
 
@@ -268,6 +274,19 @@ def report(title, question, body="", verbose=True, corpus=None, hint=None):
     return r
 
 
+def _real_df_verdict():
+    """-> ("ok"|"skip"|"fail", message) for the real statistics. Only NoCorpus may become a skip."""
+    try:
+        real_df, real_n = load_df()
+        if not isinstance(real_df, dict) or real_n <= 0:
+            return "fail", ".keyize_df.json has an unexpected shape"
+        return "ok", ""
+    except NoCorpus as e:
+        return "skip", "real-corpus check not run: %s" % e
+    except Exception as e:
+        return "fail", "could not load the real DF file: %s: %s" % (type(e).__name__, e)
+
+
 def selftest():
     fails = []
     df = {"kraken": 12, "privateer": 4, "system": 9000, "memory": 8000,
@@ -316,16 +335,44 @@ def selftest():
         fails.append("stopwords produced a false share")
 
     # the real DF file must have the shape we assume
+    # 2026-12-19 (template audit): on a fresh clone with no memory yet this FAILED, so the first
+    #   thing a new user saw was a red selftest about their setup, not the code. No corpus is now
+    #   a named SKIP of this one check. Every code check above still runs and still fails, and a
+    #   corpus that exists but loads wrong is still a FAIL. load_df itself still refuses to score.
+    skipped = []
+    kind, msg = _real_df_verdict()
+    if kind == "fail":
+        fails.append(msg)
+    elif kind == "skip":
+        skipped.append(msg)
+
+    # ...and the SKIP must never swallow a real fault: a corrupt statistics file is a FAIL.
+    global DF_PATH
+    import tempfile
+    _bad = os.path.join(tempfile.mkdtemp(prefix="findable_st_"), ".keyize_df.json")
+    io.open(_bad, "w", encoding="utf-8").write("{not json")
+    _saved, DF_PATH = DF_PATH, _bad
     try:
-        real_df, real_n = load_df()
-        if not isinstance(real_df, dict) or real_n <= 0:
-            fails.append(".keyize_df.json has an unexpected shape")
-    except Exception as e:
-        fails.append("could not load the real DF file: %s: %s" % (type(e).__name__, e))
+        if _real_df_verdict()[0] != "fail":
+            fails.append("a CORRUPT statistics file was not a FAIL; the no-corpus SKIP is "
+                         "swallowing real faults")
+    finally:
+        DF_PATH = _saved
+        try:
+            os.remove(_bad)
+        except OSError:
+            pass
 
     for f in fails:
         print("   -", f)
-    print("findable selftest:", "PASS" if not fails else "FAIL")
+    for s_ in skipped:
+        print("   SKIPPED", s_)
+    if fails:
+        print("findable selftest: FAIL")
+    elif skipped:
+        print("findable selftest: PASS on the code; %d check SKIPPED (no corpus yet)" % len(skipped))
+    else:
+        print("findable selftest: PASS")
     return 1 if fails else 0
 
 
