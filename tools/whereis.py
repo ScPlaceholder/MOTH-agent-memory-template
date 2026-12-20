@@ -93,7 +93,12 @@ def whereis(query, memory_roots=None, fs_root=None, top=5, _trace=None):
     #     about every other property in the same function, and silence reads as health.
     trace.append("filesystem")
     _qt = _recall.terms(query)
-    fs = fs_search(_qt or (query.split() or [query]), fs_root or PROJECT)
+    # 2026-12-19 (template audit, reproduced): the old fallback `query.split()` brought the stopword
+    #   hunt straight back for the one query where nothing else was left. "the of and" in a folder
+    #   with the_plan.md and android_notes.md returned both ("and" matched inside "android").
+    #   A query of only stopwords or single characters has no term worth a substring search;
+    #   the honest answer is nothing, and main() says why.
+    fs = fs_search(_qt, fs_root or PROJECT) if _qt else []
 
     return mem, fs
 
@@ -128,7 +133,11 @@ def main(argv):
         for p in fs:
             print("     %s" % p)
     else:
-        print("     no filename matched")
+        if not _recall.terms(q):
+            print("     not searched: every word in the query is a stopword or a single character,")
+            print("     which would match almost any filename. Add a word that names the thing.")
+        else:
+            print("     no filename matched")
     print()
     return 0
 
@@ -163,6 +172,17 @@ def selftest():
     if not f3:
         fails.append("STOPWORD BUG: a query beginning with a stopword found no files — the disk "
                      "search is using the first RAW word ('the') instead of the first meaningful one")
+
+    # The reproduced audit finding: an all-stopword query must not fall back to raw words.
+    io.open(os.path.join(tmp, "the_plan.md"), "w", encoding="utf-8").write("x\n")
+    io.open(os.path.join(tmp, "android_notes.md"), "w", encoding="utf-8").write("x\n")
+    m4, f4 = whereis("the of and", [memdir], tmp)
+    if f4:
+        fails.append("STOPWORD FALLBACK: an all-stopword query searched the disk for its raw words "
+                     "and returned %r" % ([os.path.basename(p) for p in f4],))
+    m5, f5 = whereis("the widget", [memdir], tmp)
+    if not any("widget" in os.path.basename(p) for p in f5):
+        fails.append("one real word beside a stopword no longer finds its file")
 
     if not mem:
         fails.append("memory hit was not found — the fixture plainly contains it")

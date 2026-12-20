@@ -167,6 +167,28 @@ def run(corpus, probes_path, top=3):
             "  is the one thing this tool exists to prevent. Add questions you know the answers to."
             % probes_path)
 
+    # 2026-12-19 (template audit, "KeyError if p['q'] is missing"): a hand-written probes file
+    #   with a missing key died with a bare KeyError, a traceback at exactly the user the refusals
+    #   above exist for. Refuse by name instead, listing every bad probe, before any is run.
+    bad = []
+    for section in ("works", "boundary"):
+        for i, p in enumerate(spec.get(section, [])):
+            if not isinstance(p, dict):
+                bad.append("%s[%d] is not an object" % (section, i))
+                continue
+            for key in ("q", "expect"):
+                if not (isinstance(p.get(key), str) and p.get(key).strip()):
+                    bad.append("%s[%d] has no %r" % (section, i, key))
+    for i, q in enumerate(spec.get("absent", [])):
+        if not (isinstance(q, str) and q.strip()):
+            bad.append("absent[%d] is not a question string" % i)
+    if bad:
+        raise SystemExit(
+            "probes file has malformed probes: %s\n  %s\n"
+            "⚠ REFUSING TO RUN. Every 'works' and 'boundary' probe needs a 'q' (the question) and an\n"
+            "  'expect' (the answer file's name, no .md); 'absent' is a list of question strings."
+            % (probes_path, "\n  ".join(bad[:10])))
+
     works = []
     for p in spec.get("works", []):
         rank, names = _rank(p["q"], p["expect"], corpus, top)
@@ -505,6 +527,19 @@ def selftest():
         fails.append("a missing corpus produced a score instead of refusing")
     except SystemExit:
         pass
+
+    # 1b. A probe missing 'q' or 'expect' must be REFUSED by name, not crash with a KeyError.
+    bad_probes = os.path.join(tmp, "bad_probes.json")
+    io.open(bad_probes, "w", encoding="utf-8").write(json.dumps(
+        {"works": [{"q": "where is the widget index"}, {"expect": "x"}]}))
+    try:
+        run(DEF_CORPUS, bad_probes)
+        fails.append("a probe with no 'expect' produced a score instead of refusing")
+    except SystemExit as e:
+        if "works[0] has no 'expect'" not in str(e) or "works[1] has no 'q'" not in str(e):
+            fails.append("the malformed-probe refusal did not name the bad probes: %r" % str(e)[:160])
+    except KeyError as e:
+        fails.append("a probe with a missing key crashed with KeyError %s instead of refusing" % e)
 
     # ★★★ 2. THE PROBES MUST NOT REUSE THE ANSWER FILE'S WORDS. This is the property that makes the
     #    benchmark meaningful, and it is a property of the DATA, so nothing else can check it.
